@@ -287,10 +287,31 @@ def fetch_reddit_mentions(
                 }
                 results.append(item)
                 fetched += 1
-                
+
+                # ✅ Fetch comments for this post via its JSON endpoint
+                # This uses the same reliable approach as the standalone scraper:
+                #   https://old.reddit.com{permalink}.json → parse comment tree
+                #   comment_url = https://reddit.com/comments/{post_id}/_/{comment_id}/
+                if include_comments:
+                    time.sleep(REQUEST_DELAY)
+                    post_comments = _fetch_post_comments(
+                        post_id=post_id,
+                        permalink=post.get("permalink", ""),
+                        post_title=title,
+                        subreddit=post.get("subreddit", ""),
+                        brand=brand,
+                        competitor=competitor,
+                        start_time=start_time,
+                        max_comments=200,   # up from 50 — capture full threads
+                    )
+                    for c in post_comments:
+                        if c["id"] not in seen_ids:
+                            results.append(c)
+                            seen_ids.add(c["id"])
+
                 # Progress logging
-                if fetched % 50 == 0:
-                    _ui_log(f"[REDDIT] Fetched {fetched} submissions...")
+                if fetched % 20 == 0:
+                    _ui_log(f"[REDDIT] Fetched {fetched} submissions + {len(results) - fetched} comments so far...")
             
             # Check if we got any new items
             if new_items_this_page == 0:
@@ -306,23 +327,145 @@ def fetch_reddit_mentions(
             # Rate limiting delay
             time.sleep(REQUEST_DELAY)
     
-    # Optional: Fetch comments
-    if include_comments:
-        remaining_limit = limit - len(results)
-        if remaining_limit > 0:
-            comment_results = _fetch_comments_public(
-                brand=brand,
-                competitor=competitor,
-                days=days,
-                limit=remaining_limit,
-                seen_ids=seen_ids,
-                start_time=start_time,
-                subreddit=subreddit
-            )
-            results.extend(comment_results)
-    
     _ui_log(f"[REDDIT] Finished. Total results: {len(results)}")
     return results
+
+
+def _parse_comment_tree(
+    nodes: list,
+    post_id: str,
+    post_title: str,
+    subreddit: str,
+    brand: str,
+    competitor: Optional[str],
+    start_time: datetime,
+    results: list,
+    max_comments: int,
+) -> None:
+    """
+    Recursively walk Reddit's comment tree and collect matching comments.
+    Constructs direct comment URLs using the reliable /_/ shortcut format,
+    identical to the standalone scraper logic.
+    """
+    for node in nodes:
+        if len(results) >= max_comments:
+            break
+
+        kind = node.get("kind", "")
+        if kind == "more":
+            continue  # skip "load more" stubs
+
+        comment = node.get("data", {})
+        created_utc = comment.get("created_utc", 0)
+
+        # Date filter
+        if created_utc and datetime.utcfromtimestamp(created_utc) < start_time:
+            # Still recurse — nested replies might be newer
+            replies = comment.get("replies")
+            if isinstance(replies, dict):
+                _parse_comment_tree(
+                    replies["data"]["children"],
+                    post_id, post_title, subreddit,
+                    brand, competitor, start_time, results, max_comments,
+                )
+            continue
+
+        body = comment.get("body", "")
+        if not body or body in ("[deleted]", "[removed]"):
+            # Still recurse
+            replies = comment.get("replies")
+            if isinstance(replies, dict):
+                _parse_comment_tree(
+                    replies["data"]["children"],
+                    post_id, post_title, subreddit,
+                    brand, competitor, start_time, results, max_comments,
+                )
+            continue
+
+        # Track which brand keywords appear in this comment body (for analysis)
+        # — but save ALL comments regardless, just like the standalone scraper.
+        # The post was already matched to the brand; all replies are relevant context.
+        matched_terms = []
+        if _word_match(brand, body):
+            matched_terms.append("brand")
+        if competitor and _word_match(competitor, body):
+            matched_terms.append("competitor")
+
+        comment_id = comment.get("id", "")
+
+        if comment_id:
+            # ✅ Reliable URL — same formula as standalone scraper
+            comment_url = f"https://reddit.com/comments/{post_id}/_/{comment_id}/"
+
+            results.append({
+                "platform":     "reddit",
+                "type":         "comment",
+                "title":        f"Comment in r/{subreddit}: {post_title[:60]}",
+                "text":         body,
+                "url":          comment_url,
+                "post_id":      post_id,
+                "score":        comment.get("score", 0),
+                "comments":     0,
+                "created_utc":  created_utc,
+                "subreddit":    subreddit,
+                "matched_terms": matched_terms,  # empty list = contextual comment (no keyword)
+                "id":           comment_id,
+                "parent_id":    comment.get("parent_id", ""),
+                "author":       comment.get("author", "[deleted]"),
+            })
+
+        # Always recurse into replies
+        replies = comment.get("replies")
+        if isinstance(replies, dict):
+            _parse_comment_tree(
+                replies["data"]["children"],
+                post_id, post_title, subreddit,
+                brand, competitor, start_time, results, max_comments,
+            )
+
+
+def _fetch_post_comments(
+    post_id: str,
+    permalink: str,
+    post_title: str,
+    subreddit: str,
+    brand: str,
+    competitor: Optional[str],
+    start_time: datetime,
+    max_comments: int = 50,
+) -> List[Dict]:
+    """
+    Fetch and parse comments for a single Reddit post.
+    Uses old.reddit.com JSON endpoint — same as standalone scraper.
+
+    Returns list of comment dicts with reliable comment_url.
+    """
+    url = f"https://old.reddit.com{permalink}.json?raw_json=1"
+    headers = {"User-Agent": USER_AGENT}
+
+    try:
+        res = requests.get(url, headers=headers, timeout=20)
+        if res.status_code != 200:
+            _ui_log(f"[REDDIT] Comments {res.status_code} for post {post_id}")
+            return []
+
+        data = res.json()
+        if len(data) < 2:
+            return []
+
+        results: List[Dict] = []
+        _parse_comment_tree(
+            data[1]["data"]["children"],
+            post_id, post_title, subreddit,
+            brand, competitor, start_time, results, max_comments,
+        )
+        _ui_log(f"[REDDIT]   ↳ {len(results)} matching comments in post {post_id}")
+        return results
+
+    except Exception as e:
+        _ui_log(f"[REDDIT] Comment fetch error for {post_id}: {e}")
+        return []
+
 
 
 def _fetch_comments_public(
@@ -416,18 +559,34 @@ def _fetch_comments_public(
             
             seen_ids.add(comment_id)
             fetched += 1
-            
+
+            subreddit_name = comment.get("subreddit", "unknown")
+            # link_id is the parent post fullname e.g. "t3_abc123"
+            link_id = comment.get("link_id", "")  # e.g. t3_abc123
+            post_id = link_id.replace("t3_", "") if link_id else ""
+
+            # Direct comment link: https://reddit.com/r/sub/comments/postid/_/commentid/
+            permalink = comment.get("permalink", "")
+            if permalink:
+                comment_url = f"https://reddit.com{permalink}"
+            elif post_id:
+                comment_url = f"https://reddit.com/r/{subreddit_name}/comments/{post_id}/_/{comment_id}/"
+            else:
+                comment_url = ""
+
             item = {
                 "platform": "reddit",
-                "title": f"Comment in r/{comment.get('subreddit', 'unknown')}",
+                "title": f"Comment in r/{subreddit_name}",
                 "text": body,
-                "url": f"https://reddit.com{comment.get('permalink', '')}",
+                "url": comment_url,          # ← direct comment link
+                "post_id": post_id,          # ← parent post ID
                 "score": comment.get("score", 0),
                 "comments": 0,
                 "created_utc": created_utc,
-                "subreddit": comment.get("subreddit", ""),
+                "subreddit": subreddit_name,
                 "matched_terms": matched_terms,
                 "id": comment_id,
+                "parent_id": comment.get("parent_id", ""),
                 "type": "comment"
             }
             results.append(item)

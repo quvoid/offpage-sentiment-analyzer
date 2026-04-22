@@ -27,26 +27,31 @@ def _import_module(name: str):
         return None
 
 # ------------ Reddit ------------
-def fetch_reddit_mentions_for_brand(brand: str, limit: int = 200) -> List[Dict]:
+def fetch_reddit_mentions_for_brand(brand: str, limit: int = 200, days: int = 90) -> List[Dict]:
     """
-    Calls reddit_client.fetch_reddit_mentions(brand, competitor=None, days=14, limit=limit)
+    Calls reddit_client.fetch_reddit_mentions(brand, competitor=None, days=days, limit=limit)
     Uses Public JSON method - no API keys required.
+
+    Args:
+        brand: Brand keyword to search
+        limit: Max mentions to fetch
+        days:  How many days to look back (default 90 = ~3 months)
     """
-    _ui_log(f"[DATA] Fetching Reddit mentions for '{brand}'...")
-    
+    _ui_log(f"[DATA] Fetching Reddit mentions for '{brand}' | limit={limit}, days={days}...")
+
     mod = _import_module("reddit_client")
     if not mod:
         _ui_log("[DATA] reddit_client module not found!")
         return []
-    
+
     fn = getattr(mod, "fetch_reddit_mentions", None)
     if not callable(fn):
         _ui_log("[DATA] fetch_reddit_mentions function not found!")
         return []
-    
+
     try:
-        # Call with full signature
-        res = fn(brand, None, 14, limit)
+        # Pass days through to reddit_client
+        res = fn(brand, None, days, limit, include_comments=True)
         if isinstance(res, list):
             _ui_log(f"[DATA] Reddit returned {len(res)} results")
             return res
